@@ -213,12 +213,16 @@ class CoreLogicTests(unittest.TestCase):
             cfg.steam_api_key = "k_steam"
             cfg.lolz_tokens = ["t1", "t2"]
             cfg.min_value_usd = 250.0
+            cfg.lolz_cooldown_seconds = 1.4
+            cfg.lolz_workers_per_key = 6
             storage.save(cfg)
 
             loaded = storage.load()
             self.assertEqual(loaded.steam_api_key, "k_steam")
             self.assertEqual(loaded.lolz_tokens, ["t1", "t2"])
             self.assertAlmostEqual(loaded.min_value_usd, 250.0)
+            self.assertAlmostEqual(loaded.lolz_cooldown_seconds, 1.4)
+            self.assertEqual(loaded.lolz_workers_per_key, 6)
 
 
 if __name__ == "__main__":

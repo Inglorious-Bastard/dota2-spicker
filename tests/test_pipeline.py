@@ -624,6 +624,112 @@ class PipelineAndPoolTests(unittest.TestCase):
             self.assertIn("[ERROR] Контекст сбоя: тестовое исключение", content)
             self.assertIn("ValueError: тестовое исключение", content)
 
+    def test_pool_overlaps_slow_requests_on_single_key(self) -> None:
+        pool = LolzKeyPool(
+            tokens=["single_slow_tok"],
+            cooldown_seconds=0.08,
+            max_concurrent_per_key=4,
+        )
+        try:
+            stop = threading.Event()
+            starts: list[float] = []
+            lock = threading.Lock()
+
+            def worker() -> None:
+                slot = pool.acquire_slot(stop)
+                self.assertIsNotNone(slot)
+                with lock:
+                    starts.append(time.monotonic())
+                time.sleep(0.25)
+                pool.release_slot(slot)
+
+            t0 = time.monotonic()
+            threads = [threading.Thread(target=worker) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=3.0)
+            elapsed = time.monotonic() - t0
+
+            # Последовательно 3 * 0.25с = 0.75с+; параллельно должно уложиться < 0.55с
+            self.assertEqual(len(starts), 3)
+            self.assertLess(elapsed, 0.55)
+            starts.sort()
+            self.assertGreaterEqual(starts[1] - starts[0], 0.07)
+            self.assertGreaterEqual(starts[2] - starts[1], 0.07)
+        finally:
+            pool.close()
+
+    def test_scan_engine_concurrent_workers_per_key(self) -> None:
+        repo = InventoryCacheRepository(":memory:")
+        done_event = threading.Event()
+        checked = {"n": 0}
+        checked_lock = threading.Lock()
+
+        mock_steam = MagicMock()
+        mock_steam.get_tip_sequence.return_value = 700
+        match = MatchInfo.from_raw(
+            {
+                "match_id": 888555,
+                "match_seq_num": 701,
+                "start_time": 1700000100,
+                "duration": 1800,
+                "radiant_win": True,
+                "lobby_type": 7,
+                "game_mode": 22,
+                "players": [
+                    {"account_id": 117970633, "player_slot": 0, "hero_id": 5, "kills": 1, "deaths": 2, "assists": 3},
+                    {"account_id": 154283108, "player_slot": 1, "hero_id": 54, "kills": 9, "deaths": 1, "assists": 4},
+                    {"account_id": 227887182, "player_slot": 128, "hero_id": 88, "kills": 7, "deaths": 3, "assists": 5},
+                ],
+            }
+        )
+        mock_steam.get_matches_by_sequence.side_effect = [[match], [], []]
+        mock_steam.is_wanted_match.return_value = True
+        mock_steam.get_player_summaries.return_value = {}
+
+        def slow_lolz_factory():
+            client = MagicMock()
+
+            def fake_get(steam_id: str, **_kw) -> InventoryValuation:
+                time.sleep(0.25)
+                with checked_lock:
+                    checked["n"] += 1
+                    if checked["n"] >= 3:
+                        done_event.set()
+                return InventoryValuation(
+                    steam_id64=steam_id,
+                    total_value_usd=10.0,
+                    checked_at=time.time(),
+                )
+
+            client.get_steam_value.side_effect = fake_get
+            return client
+
+        cfg = AppConfig(
+            steam_api_key="test_steam",
+            lolz_tokens=["single_key"],
+            min_value_usd=100.0,
+            lolz_cooldown_seconds=0.05,
+            lolz_workers_per_key=3,
+        )
+        engine = ScanEngine(
+            config=cfg,
+            cache_repo=repo,
+            steam_client=mock_steam,
+            lolz_client_factory=slow_lolz_factory,
+        )
+        try:
+            t0 = time.monotonic()
+            engine.start()
+            self.assertTrue(done_event.wait(timeout=3.0))
+            elapsed = time.monotonic() - t0
+            engine.stop()
+            self.assertLess(elapsed, 0.55)
+        finally:
+            engine.close()
+            repo.close()
+
 
 if __name__ == "__main__":
     unittest.main()

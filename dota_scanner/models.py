@@ -9,6 +9,7 @@ from dota_scanner.constants import (
     ANON_ACCOUNT_ID,
     DEFAULT_CACHE_TTL_SEC,
     DEFAULT_LOLZ_COOLDOWN_SEC,
+    DEFAULT_LOLZ_WORKERS_PER_KEY,
     DOTA_APP_ID,
 )
 
@@ -188,4 +189,5 @@ class AppConfig:
     opponent_strategy: OpponentStrategyType = OpponentStrategyType.MAX_KILLS
     cache_ttl_seconds: int = DEFAULT_CACHE_TTL_SEC
     lolz_cooldown_seconds: float = DEFAULT_LOLZ_COOLDOWN_SEC
+    lolz_workers_per_key: int = DEFAULT_LOLZ_WORKERS_PER_KEY
     app_id: int = DOTA_APP_ID

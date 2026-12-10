@@ -7,7 +7,7 @@ import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from dota_scanner.clients import LolzClient, SteamDotaClient
+from dota_scanner.clients import LolzClient, SteamDotaClient, create_lolz_session
 from dota_scanner.constants import DEFAULT_MATCH_BATCH, DEFAULT_POLL_DELAY_SEC
 from dota_scanner.exceptions import (
     LolzAuthError,
@@ -175,6 +175,7 @@ class ScanEngine:
         self._key_pool = LolzKeyPool(
             tokens=config.lolz_tokens,
             cooldown_seconds=config.lolz_cooldown_seconds,
+            max_concurrent_per_key=config.lolz_workers_per_key,
         )
         self._evaluator = HitEvaluationService(
             steam_client=self._steam_client,
@@ -255,6 +256,10 @@ class ScanEngine:
         self._evaluator.set_selector(
             OpponentSelectorFactory.create(config.opponent_strategy)
         )
+        self._key_pool.update_settings(
+            cooldown_seconds=config.lolz_cooldown_seconds,
+            max_concurrent_per_key=config.lolz_workers_per_key,
+        )
         if not self._is_running:
             self._key_pool.update_tokens(config.lolz_tokens)
             self._emit_stats()
@@ -275,6 +280,11 @@ class ScanEngine:
         with self._config_lock:
             active_cfg = self._config
 
+        self._key_pool.update_settings(
+            cooldown_seconds=active_cfg.lolz_cooldown_seconds,
+            max_concurrent_per_key=active_cfg.lolz_workers_per_key,
+        )
+
         if not active_cfg.steam_api_key.strip():
             raise SteamApiError("Укажите STEAM_API_KEY в настройках перед запуском")
         if self._key_pool.active_count == 0:
@@ -292,7 +302,9 @@ class ScanEngine:
         )
         self._poller_thread.start()
 
-        worker_count = max(1, self._key_pool.active_count)
+        active_keys = max(1, self._key_pool.active_count)
+        workers_per_key = max(1, int(active_cfg.lolz_workers_per_key))
+        worker_count = active_keys * workers_per_key
         self._worker_threads = []
         for idx in range(worker_count):
             worker = threading.Thread(
@@ -306,7 +318,8 @@ class ScanEngine:
 
         self._on_log(
             "INFO",
-            f"Сканер запущен: активных ключей Lolz = {worker_count}, "
+            f"Сканер запущен: ключей Lolz = {active_keys}, воркеров = {worker_count} "
+            f"(по {workers_per_key}/ключ, интервал {active_cfg.lolz_cooldown_seconds:.1f}с), "
             f"порог = ${active_cfg.min_value_usd:.2f}",
         )
         self._on_state_changed(True)
@@ -671,40 +684,57 @@ class ScanEngine:
             return False
 
     def _run_worker(self, worker_id: int) -> None:
-        while not self._stop_event.is_set():
-            try:
-                task = self._task_queue.get(timeout=0.3)
-            except queue.Empty:
-                continue
+        worker_session = (
+            create_lolz_session() if self._lolz_client_factory is None else None
+        )
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    task = self._task_queue.get(timeout=0.3)
+                except queue.Empty:
+                    continue
 
-            steam_id64 = task.player.steam_id64
-            if not steam_id64:
-                self._task_queue.task_done()
-                continue
+                steam_id64 = task.player.steam_id64
+                if not steam_id64:
+                    self._task_queue.task_done()
+                    continue
 
-            requeued = False
-            try:
-                requeued = self._process_task(worker_id, task, steam_id64)
-            except Exception as exc:
-                with self._stats_lock:
-                    self._errors_count += 1
-                tb = traceback.format_exc().rstrip()
-                self._on_log(
-                    "ERROR",
-                    f"Воркер #{worker_id}: необработанная ошибка для {steam_id64} (матч {task.match.match_id}): {exc}\n{tb}",
-                )
-            finally:
-                if not requeued:
-                    with self._in_flight_lock:
-                        self._in_flight_ids.discard(steam_id64)
-                self._task_queue.task_done()
-                self._emit_stats()
+                requeued = False
+                try:
+                    requeued = self._process_task(
+                        worker_id,
+                        task,
+                        steam_id64,
+                        worker_session=worker_session,
+                    )
+                except Exception as exc:
+                    with self._stats_lock:
+                        self._errors_count += 1
+                    tb = traceback.format_exc().rstrip()
+                    self._on_log(
+                        "ERROR",
+                        f"Воркер #{worker_id}: необработанная ошибка для {steam_id64} (матч {task.match.match_id}): {exc}\n{tb}",
+                    )
+                finally:
+                    if not requeued:
+                        with self._in_flight_lock:
+                            self._in_flight_ids.discard(steam_id64)
+                    self._task_queue.task_done()
+                    self._emit_stats()
+        finally:
+            if worker_session is not None:
+                try:
+                    worker_session.close()
+                except Exception:
+                    pass
 
     def _process_task(
         self,
         worker_id: int,
         task: PlayerTask,
         steam_id64: str,
+        *,
+        worker_session: object | None = None,
     ) -> bool:
         with self._config_lock:
             min_value_usd = self._config.min_value_usd
@@ -749,7 +779,7 @@ class ScanEngine:
                 self._handle_no_active_keys(worker_id)
             return False
 
-        client = self._create_lolz_client(slot.session, slot.token)
+        client = self._create_lolz_client(worker_session or slot.session, slot.token)
         self._on_log(
             "INFO",
             f"[LOLZ ->] Воркер #{worker_id} | ключ {slot.masked_token} | "

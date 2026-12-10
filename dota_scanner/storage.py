@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from dota_scanner.constants import (
     DEFAULT_CACHE_TTL_SEC,
     DEFAULT_LOLZ_COOLDOWN_SEC,
+    DEFAULT_LOLZ_WORKERS_PER_KEY,
     DOTA_APP_ID,
 )
 from dota_scanner.models import (
@@ -201,6 +202,10 @@ class ConfigStorage:
             lolz_cooldown_seconds=float(
                 raw.get("lolz_cooldown_seconds", DEFAULT_LOLZ_COOLDOWN_SEC)
             ),
+            lolz_workers_per_key=max(
+                1,
+                int(raw.get("lolz_workers_per_key", DEFAULT_LOLZ_WORKERS_PER_KEY)),
+            ),
             app_id=int(raw.get("app_id", DOTA_APP_ID)),
         )
 
@@ -216,6 +221,7 @@ class ConfigStorage:
             "opponent_strategy": config.opponent_strategy.value,
             "cache_ttl_seconds": int(config.cache_ttl_seconds),
             "lolz_cooldown_seconds": float(config.lolz_cooldown_seconds),
+            "lolz_workers_per_key": max(1, int(config.lolz_workers_per_key)),
             "app_id": int(config.app_id),
         }
         self._config_path.write_text(

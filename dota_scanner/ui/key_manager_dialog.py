@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -32,7 +33,7 @@ class KeyManagerDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Ключи API и настройки парсера")
-        self.resize(700, 580)
+        self.resize(720, 620)
         self._base_config = config
         self._snapshots = snapshots or []
         self._build_ui()
@@ -66,6 +67,32 @@ class KeyManagerDialog(QDialog):
         self.cache_ttl_hours.setSuffix(" ч")
         form.addRow("Время жизни кэша (SQLite):", self.cache_ttl_hours)
 
+        speed_row = QHBoxLayout()
+        speed_row.setSpacing(10)
+
+        self.cooldown_spin = QDoubleSpinBox()
+        self.cooldown_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self.cooldown_spin.setRange(0.2, 30.0)
+        self.cooldown_spin.setDecimals(1)
+        self.cooldown_spin.setSingleStep(0.2)
+        self.cooldown_spin.setSuffix(" сек")
+        self.cooldown_spin.setValue(max(0.2, float(self._base_config.lolz_cooldown_seconds)))
+        self.cooldown_spin.valueChanged.connect(self._update_capacity_badge)
+
+        workers_lbl = QLabel("Потоков на ключ:")
+        self.workers_per_key_spin = QSpinBox()
+        self.workers_per_key_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.workers_per_key_spin.setRange(1, 10)
+        self.workers_per_key_spin.setSuffix(" шт")
+        self.workers_per_key_spin.setValue(max(1, int(self._base_config.lolz_workers_per_key)))
+        self.workers_per_key_spin.valueChanged.connect(self._update_capacity_badge)
+
+        speed_row.addWidget(self.cooldown_spin)
+        speed_row.addWidget(workers_lbl)
+        speed_row.addWidget(self.workers_per_key_spin)
+        speed_row.addStretch()
+        form.addRow("Интервал запроса Lolz:", speed_row)
+
         root.addLayout(form)
 
         tokens_header = QHBoxLayout()
@@ -79,10 +106,10 @@ class KeyManagerDialog(QDialog):
 
         self.tokens_edit = QPlainTextEdit()
         self.tokens_edit.setPlaceholderText(
-            "token_1\ntoken_2\ntoken_3\n(Каждый токен даёт до 20 запросов/мин)"
+            "token_1\ntoken_2\ntoken_3\n(Уменьшите интервал или увеличьте потоки на ключ для ускорения)"
         )
         self.tokens_edit.setPlainText("\n".join(self._base_config.lolz_tokens))
-        self.tokens_edit.setMinimumHeight(130)
+        self.tokens_edit.setMinimumHeight(120)
         self.tokens_edit.textChanged.connect(self._update_capacity_badge)
         root.addWidget(self.tokens_edit)
 
@@ -143,8 +170,12 @@ class KeyManagerDialog(QDialog):
 
     def _update_capacity_badge(self) -> None:
         count = len(self._parse_tokens())
-        rpm = count * 20
-        self.capacity_label.setText(f"Ключей: {count} · ~{rpm} запр/мин")
+        cooldown = max(0.1, float(self.cooldown_spin.value()))
+        rpm = int(round(count * (60.0 / cooldown)))
+        workers = count * int(self.workers_per_key_spin.value())
+        self.capacity_label.setText(
+            f"Ключей: {count} · потоков: {workers} · до ~{rpm} запр/мин"
+        )
 
     def build_config(self) -> AppConfig:
         return AppConfig(
@@ -156,6 +187,7 @@ class KeyManagerDialog(QDialog):
             dota_only_inventory=self.dota_only_cb.isChecked(),
             opponent_strategy=self._base_config.opponent_strategy,
             cache_ttl_seconds=self.cache_ttl_hours.value() * 3600,
-            lolz_cooldown_seconds=self._base_config.lolz_cooldown_seconds,
+            lolz_cooldown_seconds=float(self.cooldown_spin.value()),
+            lolz_workers_per_key=int(self.workers_per_key_spin.value()),
             app_id=self._base_config.app_id,
         )
