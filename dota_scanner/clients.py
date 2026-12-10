@@ -54,6 +54,17 @@ def _interruptible_sleep(
     return False
 
 
+def _response_snippet(response: Any, max_len: int = 220) -> str:
+    """Возвращает короткую однострочную выдержку тела ответа для диагностики в логах."""
+    raw = getattr(response, "text", None)
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    cleaned = " ".join(raw.split())
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
 class BaseApiClient:
     """Базовый HTTP-клиент с управлением сессией и контекстным менеджером."""
 
@@ -114,8 +125,10 @@ class SteamDotaClient(BaseApiClient):
                         raise SteamApiError("Прервано при ожидании лимита Steam API")
                     continue
                 if response.status_code in (401, 403):
+                    snippet = _response_snippet(response)
+                    detail = f": {snippet}" if snippet else ""
                     raise SteamApiError(
-                        f"Некорректный или запрещённый STEAM_API_KEY (HTTP {response.status_code})"
+                        f"Некорректный или запрещённый STEAM_API_KEY (HTTP {response.status_code}){detail}"
                     )
                 response.raise_for_status()
                 payload = response.json()
@@ -123,7 +136,7 @@ class SteamDotaClient(BaseApiClient):
                 if result.get("status") == 1:
                     return result
                 last_error = SteamApiError(
-                    f"{method}: неожиданный status={result.get('status')}"
+                    f"{method}: неожиданный status={result.get('status')} ({result.get('statusDetail', '')})"
                 )
             except requests.RequestException as exc:
                 last_error = exc
@@ -341,32 +354,37 @@ class LolzClient(BaseApiClient):
         except _NETWORK_EXCEPTIONS as exc:
             raise LolzNetworkError(f"Сетевая ошибка Lolz API: {exc}") from exc
 
+        snippet = _response_snippet(response)
+        detail = f" [{snippet}]" if snippet else ""
+
         if response.status_code == 429:
-            raise LolzRateLimitError("Lolz API вернул 429 Too Many Requests")
+            raise LolzRateLimitError(f"Lolz API вернул 429 Too Many Requests{detail}")
         if response.status_code == 401:
-            raise LolzAuthError("Ошибка авторизации Lolz API (HTTP 401)")
+            raise LolzAuthError(f"Ошибка авторизации Lolz API (HTTP 401){detail}")
         if response.status_code == 403:
             if self._is_private_inventory_403(response):
                 raise LolzPrivateInventoryError(
-                    "Инвентарь или профиль Steam закрыт (Lolz HTTP 403)"
+                    f"Инвентарь или профиль Steam закрыт (Lolz HTTP 403){detail}"
                 )
-            raise LolzAuthError("Ошибка доступа Lolz API / WAF (HTTP 403)")
+            raise LolzAuthError(f"Ошибка доступа Lolz API / WAF (HTTP 403){detail}")
         if response.status_code in (400, 404):
             raise LolzPrivateInventoryError(
-                f"Инвентарь недоступен или скрыт (HTTP {response.status_code})"
+                f"Инвентарь недоступен или скрыт (HTTP {response.status_code}){detail}"
             )
 
         try:
             response.raise_for_status()
         except _NETWORK_EXCEPTIONS as exc:
             raise LolzNetworkError(
-                f"Ошибка HTTP Lolz API ({response.status_code}): {exc}"
+                f"Ошибка HTTP Lolz API ({response.status_code}): {exc}{detail}"
             ) from exc
 
         try:
             payload = response.json()
         except ValueError as exc:
-            raise LolzNetworkError(f"Некорректный JSON от Lolz API: {exc}") from exc
+            raise LolzNetworkError(
+                f"Некорректный JSON от Lolz API (HTTP {response.status_code}): {exc}{detail}"
+            ) from exc
 
         if "errors" in payload and not payload.get("data"):
             err_text = str(payload.get("errors"))
@@ -377,7 +395,7 @@ class LolzClient(BaseApiClient):
         data = payload.get("data")
         if not isinstance(data, dict) or data.get("totalValue") is None:
             raise LolzPrivateInventoryError(
-                "Инвентарь скрыт или стоимость не определена"
+                f"Инвентарь скрыт или стоимость не определена{detail}"
             )
 
         try:

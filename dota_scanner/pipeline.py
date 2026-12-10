@@ -3,6 +3,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -98,6 +99,13 @@ class HitEvaluationService:
             return profile
         except SteamApiError as exc:
             self._log("WARN", f"Не удалось получить профиль соперника {steam_id64}: {exc}")
+            return None
+        except Exception as exc:
+            tb = traceback.format_exc().rstrip()
+            self._log(
+                "ERROR",
+                f"Неожиданная ошибка при загрузке профиля {steam_id64}: {exc}\n{tb}",
+            )
             return None
 
     def evaluate(
@@ -332,6 +340,49 @@ class ScanEngine:
         if self._owns_steam_client:
             self._steam_client.close()
 
+    def _log_valuation_result(
+        self,
+        *,
+        source: str,
+        steam_id64: str,
+        match_id: int,
+        valuation: InventoryValuation,
+        min_value_usd: float,
+        hit: MatchHit | None,
+        extra: str = "",
+    ) -> None:
+        meta = f"матч {match_id}" + (f", {extra}" if extra else "")
+        if valuation.is_private:
+            self._on_log(
+                "INFO",
+                f"[{source}] {steam_id64} ({meta}): приватный профиль/инвентарь (пропуск)",
+            )
+            return
+
+        if hit is not None:
+            opp_desc = (
+                f"соперник: {hit.opponent.steam_id64}"
+                if hit.opponent and hit.opponent.steam_id64
+                else "без открытого соперника"
+            )
+            self._on_log(
+                "INFO",
+                f"[{source}] {steam_id64} ({meta}): "
+                f"${valuation.total_value_usd:.2f} >= ${min_value_usd:.2f} -> НАЙДЕН ({opp_desc})",
+            )
+        elif valuation.total_value_usd >= min_value_usd:
+            self._on_log(
+                "INFO",
+                f"[{source}] {steam_id64} ({meta}): "
+                f"${valuation.total_value_usd:.2f} >= ${min_value_usd:.2f} -> пропуск (нет открытого соперника)",
+            )
+        else:
+            self._on_log(
+                "INFO",
+                f"[{source}] {steam_id64} ({meta}): "
+                f"${valuation.total_value_usd:.2f} < ${min_value_usd:.2f} (ниже порога)",
+            )
+
     def _prefetch_profiles(
         self,
         matches: list[MatchInfo],
@@ -364,8 +415,19 @@ class ScanEngine:
                 if fetched:
                     self._evaluator.cache_profiles(fetched)
                     result.update(fetched)
-            except SteamApiError:
-                pass
+            except SteamApiError as exc:
+                self._on_log(
+                    "WARN",
+                    f"[STEAM] Ошибка предзагрузки профилей ({len(missing_ids)} шт.): {exc}",
+                )
+            except Exception as exc:
+                with self._stats_lock:
+                    self._errors_count += 1
+                tb = traceback.format_exc().rstrip()
+                self._on_log(
+                    "ERROR",
+                    f"[STEAM] Неожиданная ошибка предзагрузки профилей: {exc}\n{tb}",
+                )
 
         return result
 
@@ -384,11 +446,16 @@ class ScanEngine:
         for player in match.open_players():
             if self._stop_event.is_set():
                 return
-            if require_open_opponent and not match.open_opponents_for(player):
-                continue
 
             steam_id64 = player.steam_id64
             if not steam_id64:
+                continue
+
+            if require_open_opponent and not match.open_opponents_for(player):
+                self._on_log(
+                    "INFO",
+                    f"[ПРОПУСК] {steam_id64} (матч {match.match_id}): нет открытых соперников в противоположной команде",
+                )
                 continue
 
             cached = self._cache_repo.get_valid(steam_id64, ttl_seconds=cache_ttl)
@@ -402,6 +469,14 @@ class ScanEngine:
                     min_value_usd=min_value_usd,
                     require_open_opponent=require_open_opponent,
                     stop_event=self._stop_event,
+                )
+                self._log_valuation_result(
+                    source="КЭШ",
+                    steam_id64=steam_id64,
+                    match_id=match.match_id,
+                    valuation=cached,
+                    min_value_usd=min_value_usd,
+                    hit=hit,
                 )
                 if hit is not None:
                     with self._stats_lock:
@@ -425,10 +500,19 @@ class ScanEngine:
                 )
                 with self._stats_lock:
                     self._checked_total += 1
+                self._on_log(
+                    "INFO",
+                    f"[ПРОПУСК] {steam_id64} (матч {match.match_id}): "
+                    f"закрытый профиль Steam (visibility={profile.community_visibility}), записан в кэш",
+                )
                 continue
 
             with self._in_flight_lock:
                 if steam_id64 in self._in_flight_ids:
+                    self._on_log(
+                        "INFO",
+                        f"[ОЧЕРЕДЬ] {steam_id64} (матч {match.match_id}): уже в очереди проверки",
+                    )
                     continue
                 self._in_flight_ids.add(steam_id64)
 
@@ -464,60 +548,89 @@ class ScanEngine:
             self._on_log("ERROR", f"Не удалось получить стартовый sequence: {exc}")
             self._emit_stats()
             return
+        except Exception as exc:
+            with self._stats_lock:
+                self._errors_count += 1
+            tb = traceback.format_exc().rstrip()
+            self._on_log(
+                "ERROR",
+                f"Критическая ошибка старта поллера Steam: {exc}\n{tb}",
+            )
+            self._emit_stats()
+            return
 
         while not self._stop_event.is_set():
-            self._wait_queue_backpressure()
-            if self._stop_event.is_set():
-                break
-
             try:
-                matches = self._steam_client.get_matches_by_sequence(
-                    start_seq=seq,
-                    batch=DEFAULT_MATCH_BATCH,
-                    stop_event=self._stop_event,
+                self._wait_queue_backpressure()
+                if self._stop_event.is_set():
+                    break
+
+                try:
+                    matches = self._steam_client.get_matches_by_sequence(
+                        start_seq=seq,
+                        batch=DEFAULT_MATCH_BATCH,
+                        stop_event=self._stop_event,
+                    )
+                except SteamApiError as exc:
+                    if self._stop_event.is_set():
+                        break
+                    with self._stats_lock:
+                        self._errors_count += 1
+                    self._on_log("WARN", f"Ошибка Steam API при чтении матчей (SEQ {seq}): {exc}")
+                    self._emit_stats()
+                    if self._stop_event.wait(timeout=5.0):
+                        break
+                    continue
+
+                if not matches:
+                    if self._stop_event.wait(timeout=DEFAULT_POLL_DELAY_SEC):
+                        break
+                    continue
+
+                with self._config_lock:
+                    only_ranked = self._config.only_ranked
+
+                wanted_matches: list[MatchInfo] = []
+                for match in matches:
+                    if self._stop_event.is_set():
+                        break
+                    if self._steam_client.is_wanted_match(match, only_ranked=only_ranked):
+                        wanted_matches.append(match)
+
+                profiles_map = self._prefetch_profiles(wanted_matches)
+
+                for match in wanted_matches:
+                    if self._stop_event.is_set():
+                        break
+                    with self._stats_lock:
+                        self._matches_processed += 1
+                    self._enqueue_or_use_cache(match, profiles_map)
+
+                seq = max(m.match_seq_num for m in matches) + 1
+                with self._stats_lock:
+                    self._current_seq = seq
+                self._on_log(
+                    "INFO",
+                    f"[STEAM] Батч SEQ -> {seq}: всего матчей={len(matches)}, "
+                    f"подходящих={len(wanted_matches)}, очередь={self._task_queue.qsize()}",
                 )
-            except SteamApiError as exc:
+                self._emit_stats()
+
+                if len(matches) < DEFAULT_MATCH_BATCH:
+                    if self._stop_event.wait(timeout=DEFAULT_POLL_DELAY_SEC):
+                        break
+            except Exception as exc:
                 if self._stop_event.is_set():
                     break
                 with self._stats_lock:
                     self._errors_count += 1
-                self._on_log("WARN", f"Ошибка Steam API при чтении матчей: {exc}")
+                tb = traceback.format_exc().rstrip()
+                self._on_log(
+                    "ERROR",
+                    f"Неожиданная ошибка в потоке поллера Steam: {exc}\n{tb}",
+                )
                 self._emit_stats()
                 if self._stop_event.wait(timeout=5.0):
-                    break
-                continue
-
-            if not matches:
-                if self._stop_event.wait(timeout=DEFAULT_POLL_DELAY_SEC):
-                    break
-                continue
-
-            with self._config_lock:
-                only_ranked = self._config.only_ranked
-
-            wanted_matches: list[MatchInfo] = []
-            for match in matches:
-                if self._stop_event.is_set():
-                    break
-                if self._steam_client.is_wanted_match(match, only_ranked=only_ranked):
-                    wanted_matches.append(match)
-
-            profiles_map = self._prefetch_profiles(wanted_matches)
-
-            for match in wanted_matches:
-                if self._stop_event.is_set():
-                    break
-                with self._stats_lock:
-                    self._matches_processed += 1
-                self._enqueue_or_use_cache(match, profiles_map)
-
-            seq = max(m.match_seq_num for m in matches) + 1
-            with self._stats_lock:
-                self._current_seq = seq
-            self._emit_stats()
-
-            if len(matches) < DEFAULT_MATCH_BATCH:
-                if self._stop_event.wait(timeout=DEFAULT_POLL_DELAY_SEC):
                     break
 
     def _create_lolz_client(self, slot_session, token: str) -> LolzClient:
@@ -572,6 +685,14 @@ class ScanEngine:
             requeued = False
             try:
                 requeued = self._process_task(worker_id, task, steam_id64)
+            except Exception as exc:
+                with self._stats_lock:
+                    self._errors_count += 1
+                tb = traceback.format_exc().rstrip()
+                self._on_log(
+                    "ERROR",
+                    f"Воркер #{worker_id}: необработанная ошибка для {steam_id64} (матч {task.match.match_id}): {exc}\n{tb}",
+                )
             finally:
                 if not requeued:
                     with self._in_flight_lock:
@@ -604,6 +725,15 @@ class ScanEngine:
                 require_open_opponent=require_open_opponent,
                 stop_event=self._stop_event,
             )
+            self._log_valuation_result(
+                source="КЭШ",
+                steam_id64=steam_id64,
+                match_id=task.match.match_id,
+                valuation=cached,
+                min_value_usd=min_value_usd,
+                hit=hit,
+                extra=f"воркер #{worker_id}",
+            )
             if hit is not None:
                 with self._stats_lock:
                     self._hits_found += 1
@@ -620,6 +750,12 @@ class ScanEngine:
             return False
 
         client = self._create_lolz_client(slot.session, slot.token)
+        self._on_log(
+            "INFO",
+            f"[LOLZ ->] Воркер #{worker_id} | ключ {slot.masked_token} | "
+            f"чек {steam_id64} (матч {task.match.match_id}, попытка {task.retry_count + 1}/{self._max_task_retries + 1})",
+        )
+        started_at = time.monotonic()
         try:
             valuation = client.get_steam_value(
                 steam_id=steam_id64,
@@ -627,6 +763,7 @@ class ScanEngine:
                 app_id=app_id,
                 token_override=slot.token,
             )
+            elapsed = time.monotonic() - started_at
             self._key_pool.release_slot(slot)
             self._cache_repo.upsert(valuation)
             with self._stats_lock:
@@ -639,13 +776,23 @@ class ScanEngine:
                 require_open_opponent=require_open_opponent,
                 stop_event=self._stop_event,
             )
+            self._log_valuation_result(
+                source="LOLZ OK",
+                steam_id64=steam_id64,
+                match_id=task.match.match_id,
+                valuation=valuation,
+                min_value_usd=min_value_usd,
+                hit=hit,
+                extra=f"воркер #{worker_id}, ключ {slot.masked_token}, {elapsed:.2f}с",
+            )
             if hit is not None:
                 with self._stats_lock:
                     self._hits_found += 1
                 self._on_hit(hit)
             return False
 
-        except LolzPrivateInventoryError:
+        except LolzPrivateInventoryError as exc:
+            elapsed = time.monotonic() - started_at
             self._key_pool.release_slot(slot)
             private_val = InventoryValuation(
                 steam_id64=steam_id64,
@@ -658,27 +805,36 @@ class ScanEngine:
             self._cache_repo.upsert(private_val)
             with self._stats_lock:
                 self._checked_total += 1
+            self._on_log(
+                "INFO",
+                f"[LOLZ ПРИВАТ] {steam_id64} (матч {task.match.match_id}, "
+                f"воркер #{worker_id}, ключ {slot.masked_token}, {elapsed:.2f}с): {exc}",
+            )
             return False
 
         except LolzRateLimitError as exc:
+            elapsed = time.monotonic() - started_at
             self._key_pool.release_slot(slot, rate_limited=True)
             with self._stats_lock:
                 self._errors_count += 1
             if task.retry_count < self._max_task_retries and self._requeue_task(task):
                 self._on_log(
                     "WARN",
-                    f"Ключ {slot.masked_token} получил 429, уходит в паузу. "
-                    f"{steam_id64} возвращён в очередь (повтор {task.retry_count + 1}/{self._max_task_retries}): {exc}",
+                    f"Воркер #{worker_id} | ключ {slot.masked_token} получил 429 ({elapsed:.2f}с), "
+                    f"уходит в паузу. {steam_id64} (матч {task.match.match_id}) возвращён в очередь "
+                    f"(повтор {task.retry_count + 1}/{self._max_task_retries}): {exc}",
                 )
                 return True
             self._on_log(
-                "WARN",
-                f"Ключ {slot.masked_token} получил 429, превышены повторы для {steam_id64}: {exc}",
+                "ERROR",
+                f"Воркер #{worker_id} | ключ {slot.masked_token} получил 429 ({elapsed:.2f}с), "
+                f"превышены повторы для {steam_id64} (матч {task.match.match_id}): {exc}",
             )
             return False
 
         except LolzAuthError as exc:
             # Ключ никогда не отключается: ставим паузу и повторяем запрос
+            elapsed = time.monotonic() - started_at
             retry_delay = max(0.0, self._config.lolz_cooldown_seconds * 2.0)
             self._key_pool.release_slot(
                 slot,
@@ -690,30 +846,46 @@ class ScanEngine:
             if task.retry_count < self._max_task_retries and self._requeue_task(task):
                 self._on_log(
                     "WARN",
-                    f"Ключ {slot.masked_token}: ошибка авторизации ({exc}). "
-                    f"Ключ остаётся активным, {steam_id64} возвращён в очередь "
+                    f"Воркер #{worker_id} | ключ {slot.masked_token}: ошибка авторизации ({exc}, {elapsed:.2f}с). "
+                    f"Ключ остаётся активным, {steam_id64} (матч {task.match.match_id}) возвращён в очередь "
                     f"(повтор {task.retry_count + 1}/{self._max_task_retries})",
                 )
                 return True
             self._on_log(
                 "ERROR",
-                f"Ключ {slot.masked_token}: ошибка авторизации ({exc}) для {steam_id64}, исчерпаны повторы",
+                f"Воркер #{worker_id} | ключ {slot.masked_token}: ошибка авторизации ({exc}, {elapsed:.2f}с) "
+                f"для {steam_id64} (матч {task.match.match_id}), исчерпаны повторы",
             )
             return False
 
         except LolzNetworkError as exc:
+            elapsed = time.monotonic() - started_at
             self._key_pool.release_slot(slot)
             with self._stats_lock:
                 self._errors_count += 1
             if task.retry_count < self._max_task_retries and self._requeue_task(task):
                 self._on_log(
                     "WARN",
-                    f"Сетевая ошибка Lolz для {steam_id64} "
-                    f"(повтор {task.retry_count + 1}/{self._max_task_retries} в очереди): {exc}",
+                    f"Воркер #{worker_id} | ключ {slot.masked_token}: сетевая ошибка Lolz ({elapsed:.2f}с) "
+                    f"для {steam_id64} (матч {task.match.match_id}, повтор {task.retry_count + 1}/{self._max_task_retries}): {exc}",
                 )
                 return True
             self._on_log(
                 "ERROR",
-                f"Сетевая ошибка Lolz для {steam_id64}: исчерпаны повторы ({exc})",
+                f"Воркер #{worker_id} | ключ {slot.masked_token}: сетевая ошибка Lolz ({elapsed:.2f}с) "
+                f"для {steam_id64} (матч {task.match.match_id}), исчерпаны повторы: {exc}",
+            )
+            return False
+
+        except Exception as exc:
+            elapsed = time.monotonic() - started_at
+            self._key_pool.release_slot(slot, error_message=str(exc))
+            with self._stats_lock:
+                self._errors_count += 1
+            tb = traceback.format_exc().rstrip()
+            self._on_log(
+                "ERROR",
+                f"Воркер #{worker_id} | ключ {slot.masked_token}: неожиданная ошибка при проверке "
+                f"{steam_id64} (матч {task.match.match_id}, {elapsed:.2f}с): {exc}\n{tb}",
             )
             return False

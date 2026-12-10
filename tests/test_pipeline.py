@@ -7,7 +7,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from dota_scanner.exceptions import LolzAuthError, LolzNetworkError, LolzRateLimitError
+from dota_scanner.exceptions import (
+    LolzAuthError,
+    LolzNetworkError,
+    LolzPrivateInventoryError,
+    LolzRateLimitError,
+)
 from dota_scanner.logger import ScannerLogger
 from dota_scanner.models import (
     AppConfig,
@@ -498,6 +503,126 @@ class PipelineAndPoolTests(unittest.TestCase):
             self.assertLess(elapsed, 0.38)
         finally:
             pool.close()
+
+    def test_detailed_inventory_check_and_unexpected_error_logging(self) -> None:
+        repo = InventoryCacheRepository(":memory:")
+        # Заранее положим одного игрока в кэш, чтобы проверить [КЭШ]
+        repo.upsert(
+            InventoryValuation(
+                steam_id64="76561198078236361",  # account_id 117970633
+                total_value_usd=25.0,
+                checked_at=time.time(),
+            )
+        )
+
+        logs: list[tuple[str, str]] = []
+        hits: list[MatchHit] = []
+        done_event = threading.Event()
+
+        mock_steam = MagicMock()
+        mock_steam.get_tip_sequence.return_value = 900
+        match = MatchInfo.from_raw(
+            {
+                "match_id": 555777,
+                "match_seq_num": 901,
+                "start_time": 1700000100,
+                "duration": 1800,
+                "radiant_win": True,
+                "lobby_type": 7,
+                "game_mode": 22,
+                "players": [
+                    # Кэшированный (117970633 -> 76561198078236361)
+                    {"account_id": 117970633, "player_slot": 0, "hero_id": 5, "kills": 1, "deaths": 2, "assists": 3},
+                    # Богатый (154283108 -> 76561198114548836)
+                    {"account_id": 154283108, "player_slot": 1, "hero_id": 54, "kills": 9, "deaths": 1, "assists": 4},
+                    # Неожиданное исключение (227887182 -> 76561198188152910)
+                    {"account_id": 227887182, "player_slot": 128, "hero_id": 88, "kills": 7, "deaths": 3, "assists": 5},
+                    # Приватный ответ от Lolz (753357154 -> 76561198713622882)
+                    {"account_id": 753357154, "player_slot": 129, "hero_id": 53, "kills": 12, "deaths": 2, "assists": 6},
+                ],
+            }
+        )
+        mock_steam.get_matches_by_sequence.side_effect = [[match], [], []]
+        mock_steam.is_wanted_match.return_value = True
+        mock_steam.get_player_summaries.return_value = {}
+
+        checked_count = {"n": 0}
+        checked_lock = threading.Lock()
+
+        def fake_lolz_factory():
+            client = MagicMock()
+
+            def fake_get_value(steam_id: str, **_kw) -> InventoryValuation:
+                with checked_lock:
+                    checked_count["n"] += 1
+                    if checked_count["n"] >= 3:
+                        done_event.set()
+                if steam_id == "76561198114548836":
+                    return InventoryValuation(
+                        steam_id64=steam_id,
+                        total_value_usd=215.5,
+                        checked_at=time.time(),
+                    )
+                if steam_id == "76561198713622882":
+                    raise LolzPrivateInventoryError("Инвентарь или профиль Steam закрыт (Lolz HTTP 403)")
+                raise RuntimeError("Неожиданный сбой парсинга")
+
+            client.get_steam_value.side_effect = fake_get_value
+            return client
+
+        cfg = AppConfig(
+            steam_api_key="test_steam",
+            lolz_tokens=["tok_log_test"],
+            min_value_usd=100.0,
+            lolz_cooldown_seconds=0.01,
+        )
+
+        engine = ScanEngine(
+            config=cfg,
+            cache_repo=repo,
+            steam_client=mock_steam,
+            lolz_client_factory=fake_lolz_factory,
+            on_hit=lambda hit: hits.append(hit),
+            on_log=lambda lvl, msg: logs.append((lvl, msg)),
+        )
+        try:
+            engine.start()
+            self.assertTrue(done_event.wait(timeout=3.0))
+            time.sleep(0.15)
+            engine.stop()
+
+            messages = [msg for _lvl, msg in logs]
+            self.assertTrue(any("[КЭШ] 76561198078236361" in m and "$25.00 < $100.00" in m for m in messages))
+            self.assertTrue(any("[LOLZ ->]" in m and "76561198114548836" in m for m in messages))
+            self.assertTrue(any("[LOLZ OK] 76561198114548836" in m and "$215.50 >= $100.00 -> НАЙДЕН" in m for m in messages))
+            self.assertTrue(any("[LOLZ ПРИВАТ] 76561198713622882" in m for m in messages))
+            self.assertTrue(
+                any(
+                    lvl == "ERROR" and "Неожиданный сбой парсинга" in msg and "Traceback" in msg
+                    for lvl, msg in logs
+                )
+            )
+            self.assertGreaterEqual(engine.get_stats().errors_count, 1)
+            self.assertEqual(len(hits), 1)
+        finally:
+            engine.close()
+            repo.close()
+
+    def test_scanner_logger_writes_exception_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "logs" / "scanner.log"
+            logger = ScannerLogger(log_path=log_file, console_output=False)
+            try:
+                try:
+                    raise ValueError("тестовое исключение")
+                except ValueError as exc:
+                    logger.log_exception("Контекст сбоя", exc)
+            finally:
+                logger.close()
+
+            content = log_file.read_text(encoding="utf-8")
+            self.assertIn("[ERROR] Контекст сбоя: тестовое исключение", content)
+            self.assertIn("ValueError: тестовое исключение", content)
 
 
 if __name__ == "__main__":

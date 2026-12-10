@@ -145,6 +145,7 @@ class ConfigStorage:
 
     def __init__(self, config_path: str | Path = "data/config.json") -> None:
         self._config_path = Path(config_path)
+        self.last_load_error: str | None = None
 
     @staticmethod
     def _parse_tokens_env(raw: str) -> list[str]:
@@ -156,6 +157,7 @@ class ConfigStorage:
         return tokens
 
     def load(self) -> AppConfig:
+        self.last_load_error = None
         load_dotenv()
         env_steam_key = os.getenv("STEAM_API_KEY", "").strip()
         env_lolz_tokens = self._parse_tokens_env(os.getenv("LOLZ_API_TOKENS", ""))
@@ -168,7 +170,8 @@ class ConfigStorage:
 
         try:
             raw = json.loads(self._config_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            self.last_load_error = f"Не удалось прочитать {self._config_path}: {exc}"
             return AppConfig(
                 steam_api_key=env_steam_key,
                 lolz_tokens=env_lolz_tokens,

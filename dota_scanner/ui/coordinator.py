@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -23,11 +24,16 @@ class AvatarLoader(QObject):
 
     avatar_ready = Signal(str)
 
-    def __init__(self, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        parent: QObject | None = None,
+        on_log: Callable[[str, str], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="Avatar")
         self._cache: dict[str, QPixmap] = {}
         self._pending: set[str] = set()
+        self._on_log = on_log or (lambda _lvl, _msg: None)
         self._image_loaded.connect(self._on_image_loaded)
 
     _image_loaded = Signal(str, QImage)
@@ -52,8 +58,15 @@ class AvatarLoader(QObject):
             image = QImage()
             if image.loadFromData(response.content):
                 self._image_loaded.emit(steam_id64, image)
-        except requests.RequestException:
+            else:
+                self._pending.discard(steam_id64)
+                self._on_log("WARN", f"Не удалось декодировать аватарку для {steam_id64}")
+        except requests.RequestException as exc:
             self._pending.discard(steam_id64)
+            self._on_log("WARN", f"Ошибка загрузки аватарки {steam_id64}: {exc}")
+        except Exception as exc:
+            self._pending.discard(steam_id64)
+            self._on_log("ERROR", f"Неожиданная ошибка загрузки аватарки {steam_id64}: {exc}")
 
     def _on_image_loaded(self, steam_id64: str, image: QImage) -> None:
         self._pending.discard(steam_id64)
@@ -105,7 +118,10 @@ class ScanCoordinator(QObject):
         self.config = self.config_storage.load()
         self.cache_repo = cache_repo or InventoryCacheRepository()
         self.file_logger = ScannerLogger(log_path=log_path)
-        self.avatar_loader = AvatarLoader(self)
+        self.avatar_loader = AvatarLoader(self, on_log=self.log_event)
+
+        if self.config_storage.last_load_error:
+            self.file_logger.log("WARN", self.config_storage.last_load_error)
 
         self.engine = ScanEngine(
             config=self.config,
@@ -120,6 +136,11 @@ class ScanCoordinator(QObject):
     def log_event(self, level: str, message: str) -> None:
         self.file_logger.log(level, message)
         self.log_received.emit(level, message)
+
+    def log_exception(self, context: str, exc: BaseException | None = None) -> None:
+        self.file_logger.log_exception(context, exc)
+        msg = f"{context}: {exc}" if exc is not None else context
+        self.log_received.emit("ERROR", msg)
 
     @property
     def is_running(self) -> bool:

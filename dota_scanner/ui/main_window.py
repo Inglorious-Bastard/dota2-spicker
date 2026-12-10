@@ -177,7 +177,7 @@ class MainWindow(QMainWindow):
         log_layout.setContentsMargins(8, 8, 8, 8)
         self.log_output = QPlainTextEdit()
         self.log_output.setReadOnly(True)
-        self.log_output.setMaximumBlockCount(400)
+        self.log_output.setMaximumBlockCount(1000)
         self.log_output.setPlaceholderText("Журнал работы парсера и пула ключей...")
         log_layout.addWidget(self.log_output)
         splitter.addWidget(self.log_frame)
@@ -303,6 +303,7 @@ class MainWindow(QMainWindow):
         try:
             self.coordinator.start()
         except Exception as exc:
+            self.coordinator.log_exception("Ошибка запуска сканера", exc)
             QMessageBox.warning(self, "Не удалось запустить сканер", str(exc))
 
     def _on_running_changed(self, running: bool) -> None:
