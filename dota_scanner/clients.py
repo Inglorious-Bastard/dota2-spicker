@@ -225,6 +225,9 @@ class SteamDotaClient(BaseApiClient):
                             player.get("profileurl")
                             or f"https://steamcommunity.com/profiles/{sid}"
                         ),
+                        community_visibility=int(
+                            player.get("communityvisibilitystate") or 3
+                        ),
                     )
             except (requests.RequestException, ValueError) as exc:
                 raise SteamApiError(
@@ -269,6 +272,41 @@ class LolzClient(BaseApiClient):
         if self.token:
             self.session.headers.update({"authorization": f"Bearer {self.token}"})
 
+    @staticmethod
+    def _is_private_inventory_403(response: Any) -> bool:
+        body_text = str(getattr(response, "text", "") or "").lower()
+        if any(
+            marker in body_text
+            for marker in ("<html", "cloudflare", "just a moment", "attention required")
+        ):
+            return False
+
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+
+        if isinstance(payload, dict) and ("errors" in payload or "error" in payload):
+            err_text = str(
+                payload.get("errors") or payload.get("error") or ""
+            ).lower()
+            if any(
+                auth_word in err_text
+                for auth_word in ("token", "unauthorized", "bearer", "scope")
+            ):
+                return False
+            return True
+
+        headers = getattr(response, "headers", None)
+        if isinstance(headers, dict):
+            content_type = str(
+                headers.get("content-type") or headers.get("Content-Type") or ""
+            ).lower()
+            if "application/json" in content_type:
+                return True
+
+        return False
+
     def get_steam_value(
         self,
         steam_id: str,
@@ -305,10 +343,14 @@ class LolzClient(BaseApiClient):
 
         if response.status_code == 429:
             raise LolzRateLimitError("Lolz API вернул 429 Too Many Requests")
-        if response.status_code in (401, 403):
-            raise LolzAuthError(
-                f"Ошибка авторизации Lolz API (HTTP {response.status_code})"
-            )
+        if response.status_code == 401:
+            raise LolzAuthError("Ошибка авторизации Lolz API (HTTP 401)")
+        if response.status_code == 403:
+            if self._is_private_inventory_403(response):
+                raise LolzPrivateInventoryError(
+                    "Инвентарь или профиль Steam закрыт (Lolz HTTP 403)"
+                )
+            raise LolzAuthError("Ошибка доступа Lolz API / WAF (HTTP 403)")
         if response.status_code in (400, 404):
             raise LolzPrivateInventoryError(
                 f"Инвентарь недоступен или скрыт (HTTP {response.status_code})"

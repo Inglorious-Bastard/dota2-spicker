@@ -169,6 +169,21 @@ class CoreLogicTests(unittest.TestCase):
         with self.assertRaises(LolzPrivateInventoryError):
             client.get_steam_value("76561198078236361")
 
+        # 403 от Lolz JSON (приватный инвентарь) -> LolzPrivateInventoryError
+        json_403 = MagicMock(status_code=403, text='{"errors":["Inventory is private"]}')
+        json_403.json.return_value = {"errors": ["Inventory is private"]}
+        json_403.headers = {"content-type": "application/json"}
+        mock_session.get.return_value = json_403
+        with self.assertRaises(LolzPrivateInventoryError):
+            client.get_steam_value("76561198078236361")
+
+        # 403 от Cloudflare WAF (HTML) -> LolzAuthError (ключ остаётся активным и ретраит)
+        cf_403 = MagicMock(status_code=403, text="<html><title>Just a moment...</title></html>")
+        cf_403.headers = {"content-type": "text/html"}
+        mock_session.get.return_value = cf_403
+        with self.assertRaises(LolzAuthError):
+            client.get_steam_value("76561198078236361")
+
     def test_steam_player_summaries_and_config_storage(self) -> None:
         mock_session = MagicMock()
         resp = MagicMock(status_code=200)

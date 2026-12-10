@@ -26,6 +26,7 @@ class ApiKeySlot:
 
     token: str
     session: Any = field(default_factory=create_lolz_session)
+    last_started_at: float = 0.0
     next_available_at: float = 0.0
     is_active: bool = True
     in_use: bool = False
@@ -107,6 +108,7 @@ class LolzKeyPool:
                     now = time.monotonic()
                     if now >= candidate.next_available_at:
                         candidate.in_use = True
+                        candidate.last_started_at = now
                         return candidate
                     wait_seconds = min(candidate.next_available_at - now, 0.25)
                 else:
@@ -140,14 +142,22 @@ class LolzKeyPool:
                     if delay_seconds is None
                     else float(delay_seconds)
                 )
-                slot.next_available_at = now + max(0.0, cooldown)
+                min_gap = min(0.25, cooldown * 0.1)
+                slot.next_available_at = max(
+                    slot.last_started_at + max(0.0, cooldown),
+                    now + min_gap,
+                )
             else:
                 cooldown = (
                     self._cooldown_seconds
                     if delay_seconds is None
                     else float(delay_seconds)
                 )
-                slot.next_available_at = now + max(0.0, cooldown)
+                min_gap = min(0.25, cooldown * 0.1)
+                slot.next_available_at = max(
+                    slot.last_started_at + max(0.0, cooldown),
+                    now + min_gap,
+                )
                 slot.last_error = ""
 
             self._condition.notify_all()

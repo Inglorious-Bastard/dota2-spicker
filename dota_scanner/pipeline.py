@@ -68,13 +68,22 @@ class HitEvaluationService:
         with self._selector_lock:
             return self._selector
 
+    def cache_profiles(self, summaries: dict[str, SteamProfileSummary]) -> None:
+        if not summaries:
+            return
+        with self._profile_lock:
+            self._profile_cache.update(summaries)
+
+    def get_cached_profile(self, steam_id64: str) -> SteamProfileSummary | None:
+        with self._profile_lock:
+            return self._profile_cache.get(steam_id64)
+
     def _fetch_profile(
         self,
         steam_id64: str,
         stop_event: threading.Event | None = None,
     ) -> SteamProfileSummary | None:
-        with self._profile_lock:
-            cached = self._profile_cache.get(steam_id64)
+        cached = self.get_cached_profile(steam_id64)
         if cached is not None:
             return cached
 
@@ -85,8 +94,7 @@ class HitEvaluationService:
             )
             profile = summaries.get(steam_id64)
             if profile is not None:
-                with self._profile_lock:
-                    self._profile_cache[steam_id64] = profile
+                self.cache_profiles({steam_id64: profile})
             return profile
         except SteamApiError as exc:
             self._log("WARN", f"Не удалось получить профиль соперника {steam_id64}: {exc}")
@@ -324,11 +332,54 @@ class ScanEngine:
         if self._owns_steam_client:
             self._steam_client.close()
 
-    def _enqueue_or_use_cache(self, match: MatchInfo) -> None:
+    def _prefetch_profiles(
+        self,
+        matches: list[MatchInfo],
+    ) -> dict[str, SteamProfileSummary]:
+        if not matches:
+            return {}
+
+        missing_ids: list[str] = []
+        result: dict[str, SteamProfileSummary] = {}
+        seen: set[str] = set()
+
+        for match in matches:
+            for player in match.open_players():
+                sid = player.steam_id64
+                if not sid or sid in seen:
+                    continue
+                seen.add(sid)
+                cached_profile = self._evaluator.get_cached_profile(sid)
+                if cached_profile is not None:
+                    result[sid] = cached_profile
+                else:
+                    missing_ids.append(sid)
+
+        if missing_ids and not self._stop_event.is_set():
+            try:
+                fetched = self._steam_client.get_player_summaries(
+                    missing_ids,
+                    stop_event=self._stop_event,
+                )
+                if fetched:
+                    self._evaluator.cache_profiles(fetched)
+                    result.update(fetched)
+            except SteamApiError:
+                pass
+
+        return result
+
+    def _enqueue_or_use_cache(
+        self,
+        match: MatchInfo,
+        profiles_map: dict[str, SteamProfileSummary] | None = None,
+    ) -> None:
         with self._config_lock:
             min_value_usd = self._config.min_value_usd
             require_open_opponent = self._config.require_open_opponent
             cache_ttl = self._config.cache_ttl_seconds
+
+        profiles = profiles_map or {}
 
         for player in match.open_players():
             if self._stop_event.is_set():
@@ -358,6 +409,24 @@ class ScanEngine:
                     self._on_hit(hit)
                 continue
 
+            # Если профиль Steam приватный (communityvisibilitystate != 3),
+            # не тратим 3-секундный слот Lolz — сразу кэшируем как закрытый.
+            profile = profiles.get(steam_id64)
+            if profile is not None and profile.community_visibility != 3:
+                self._cache_repo.upsert(
+                    InventoryValuation(
+                        steam_id64=steam_id64,
+                        total_value_usd=0.0,
+                        currency="usd",
+                        is_private=True,
+                        checked_at=time.time(),
+                        from_cache=False,
+                    )
+                )
+                with self._stats_lock:
+                    self._checked_total += 1
+                continue
+
             with self._in_flight_lock:
                 if steam_id64 in self._in_flight_ids:
                     continue
@@ -376,6 +445,12 @@ class ScanEngine:
                 with self._in_flight_lock:
                     self._in_flight_ids.discard(steam_id64)
 
+    def _wait_queue_backpressure(self) -> None:
+        max_pending = max(25, self._key_pool.active_count * 25)
+        while not self._stop_event.is_set() and self._task_queue.qsize() >= max_pending:
+            if self._stop_event.wait(timeout=0.4):
+                return
+
     def _run_poller(self) -> None:
         try:
             seq = self._steam_client.get_tip_sequence(stop_event=self._stop_event)
@@ -391,6 +466,10 @@ class ScanEngine:
             return
 
         while not self._stop_event.is_set():
+            self._wait_queue_backpressure()
+            if self._stop_event.is_set():
+                break
+
             try:
                 matches = self._steam_client.get_matches_by_sequence(
                     start_seq=seq,
@@ -416,13 +495,21 @@ class ScanEngine:
             with self._config_lock:
                 only_ranked = self._config.only_ranked
 
+            wanted_matches: list[MatchInfo] = []
             for match in matches:
                 if self._stop_event.is_set():
                     break
                 if self._steam_client.is_wanted_match(match, only_ranked=only_ranked):
-                    with self._stats_lock:
-                        self._matches_processed += 1
-                    self._enqueue_or_use_cache(match)
+                    wanted_matches.append(match)
+
+            profiles_map = self._prefetch_profiles(wanted_matches)
+
+            for match in wanted_matches:
+                if self._stop_event.is_set():
+                    break
+                with self._stats_lock:
+                    self._matches_processed += 1
+                self._enqueue_or_use_cache(match, profiles_map)
 
             seq = max(m.match_seq_num for m in matches) + 1
             with self._stats_lock:

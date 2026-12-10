@@ -398,6 +398,107 @@ class PipelineAndPoolTests(unittest.TestCase):
             self.assertIn("[WARNING] Тест таймаута", content)
             self.assertIn("[ERROR] Тест ошибки", content)
 
+    def test_private_steam_profiles_skipped_before_lolz(self) -> None:
+        repo = InventoryCacheRepository(":memory:")
+        stop_after_hit = threading.Event()
+        hits: list[MatchHit] = []
+        lolz_called_ids: list[str] = []
+
+        mock_steam = MagicMock()
+        mock_steam.get_tip_sequence.return_value = 300
+        match = MatchInfo.from_raw(
+            {
+                "match_id": 777999,
+                "match_seq_num": 301,
+                "start_time": 1700000100,
+                "duration": 1800,
+                "radiant_win": True,
+                "lobby_type": 7,
+                "game_mode": 22,
+                "players": [
+                    # Приватный профиль (community_visibility = 1) -> не должен идти в Lolz
+                    {"account_id": 111111, "player_slot": 0, "hero_id": 1, "kills": 2, "deaths": 1, "assists": 1},
+                    # Публичный богатый (154283108 -> 76561198114548836)
+                    {"account_id": 154283108, "player_slot": 1, "hero_id": 54, "kills": 8, "deaths": 2, "assists": 5},
+                    # Соперник на Dire
+                    {"account_id": 753357154, "player_slot": 128, "hero_id": 53, "kills": 10, "deaths": 3, "assists": 4},
+                ],
+            }
+        )
+        mock_steam.get_matches_by_sequence.side_effect = [[match], [], []]
+        mock_steam.is_wanted_match.return_value = True
+        mock_steam.get_player_summaries.return_value = {
+            "76561197960376839": SteamProfileSummary(
+                "76561197960376839", "PrivateGuy", "", "", community_visibility=1
+            ),
+            "76561198114548836": SteamProfileSummary(
+                "76561198114548836", "RichGuy", "", "", community_visibility=3
+            ),
+            "76561198713622882": SteamProfileSummary(
+                "76561198713622882", "EnemyGuy", "", "", community_visibility=3
+            ),
+        }
+
+        def fake_lolz_factory():
+            client = MagicMock()
+
+            def fake_get(steam_id: str, **_kw) -> InventoryValuation:
+                lolz_called_ids.append(steam_id)
+                val = 300.0 if steam_id == "76561198114548836" else 15.0
+                return InventoryValuation(steam_id64=steam_id, total_value_usd=val, checked_at=time.time())
+
+            client.get_steam_value.side_effect = fake_get
+            return client
+
+        cfg = AppConfig(
+            steam_api_key="test_steam",
+            lolz_tokens=["tok_1"],
+            min_value_usd=100.0,
+            lolz_cooldown_seconds=0.02,
+        )
+        engine = ScanEngine(
+            config=cfg,
+            cache_repo=repo,
+            steam_client=mock_steam,
+            lolz_client_factory=fake_lolz_factory,
+            on_hit=lambda hit: (hits.append(hit), stop_after_hit.set()),
+        )
+        try:
+            engine.start()
+            self.assertTrue(stop_after_hit.wait(timeout=3.0))
+            engine.stop()
+
+            self.assertNotIn("76561197960376839", lolz_called_ids)
+            self.assertIn("76561198114548836", lolz_called_ids)
+            cached_priv = repo.get_valid("76561197960376839", ttl_seconds=3600)
+            self.assertIsNotNone(cached_priv)
+            self.assertTrue(cached_priv.is_private)
+        finally:
+            engine.close()
+            repo.close()
+
+    def test_pool_paces_from_request_start(self) -> None:
+        pool = LolzKeyPool(tokens=["tok_pacer"], cooldown_seconds=0.30)
+        try:
+            stop = threading.Event()
+            t0 = time.monotonic()
+            slot1 = pool.acquire_slot(stop)
+            self.assertIsNotNone(slot1)
+            # Эмулируем запрос длительностью 0.15с (половина от 0.30с)
+            time.sleep(0.15)
+            pool.release_slot(slot1)
+
+            slot2 = pool.acquire_slot(stop)
+            elapsed = time.monotonic() - t0
+            self.assertIsNotNone(slot2)
+            pool.release_slot(slot2)
+
+            # Второй запрос должен стартовать около ~0.30с от старта первого, а не ~0.45с
+            self.assertGreaterEqual(elapsed, 0.28)
+            self.assertLess(elapsed, 0.38)
+        finally:
+            pool.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -141,6 +141,7 @@ class SteamProfileSummary:
     persona_name: str
     avatar_url: str
     profile_url: str
+    community_visibility: int = 3
 
 
 @dataclass(frozen=True)
